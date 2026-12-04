@@ -3,7 +3,8 @@
  *
  * Build:  cc -O2 -Wall -Wextra -o crial crial.c
  * Usage:  crial [--no-style] [--no-auto-connect] [--show-all]
- *                [--no-date] [--no-time] [--no-datetime]
+ *               [--no-date] [--no-time] [--no-datetime] [--no-columns]
+ *               [--log FILE]
  *
  * Plain terminal output plus a handful of ANSI escape codes: a scroll region
  * keeps a single emphasized prompt line pinned to the bottom row.
@@ -73,6 +74,8 @@ static unsigned char rx_buf[RXBUF_MAX];
 static size_t rx_len;
 static bool rx_skip_lf;
 static uint64_t rx_last;
+
+static int log_fd = -1;      /* raw received data goes here when >= 0 */
 
 static int rows = 24, cols = 80;
 static volatile sig_atomic_t g_winch, g_quit;
@@ -475,6 +478,36 @@ static void sent_row(const char *s, size_t n)
     }
 }
 
+/* ------------------------------------------------------------ raw data log */
+
+static int open_log(const char *path)
+{
+    char full[PATH_MAX];
+    const char *home = getenv("HOME");
+    if (path[0] == '~' && path[1] == '/' && home) snprintf(full, sizeof full, "%s%s", home, path + 1);
+    else snprintf(full, sizeof full, "%s", path);
+    return open(full, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+}
+
+static void close_log(void)
+{
+    if (log_fd >= 0) close(log_fd);
+    log_fd = -1;
+}
+
+static void log_write(const void *b, size_t n)
+{
+    size_t off = 0;
+    while (log_fd >= 0 && off < n) {
+        ssize_t w = write(log_fd, (const char *)b + off, n - off);
+        if (w > 0) { off += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        int e = errno;
+        close_log();
+        logmsg('e', "Log write failed (%s); logging stopped", strerror(e));
+    }
+}
+
 /* --------------------------------------------------------------- receiving */
 
 static void rx_emit(void)
@@ -565,7 +598,8 @@ static void cmd_help(void)
     static const char *const lines[] = {
         "Commands:",
         "  /clear                    Clear the terminal",
-        "  /column (date|time|datetime|type)  Toggle a column",
+        "  /column (date|time|type)...  Toggle one or more columns",
+        "  /log [FILE]               Log raw received data to FILE (no FILE stops)",
         "  /delimiter ( |0|,|\\t)     Set the column delimiter",
         "  /exit                     Close the program (also <C-c>, <C-\\>)",
         "  /help                     Show this help",
@@ -608,7 +642,7 @@ static int run_command(Sess *s, char *line)
     bool has_arg = false;
     if (sp) { *sp = 0; arg = sp + 1; has_arg = true; }
 
-    char targ[64];                          /* arg with trailing blanks removed */
+    char targ[TBUF_MAX];                    /* arg with trailing blanks removed */
     snprintf(targ, sizeof targ, "%s", arg);
     for (size_t l = strlen(targ); l && targ[l - 1] == ' '; ) targ[--l] = 0;
 
@@ -628,15 +662,37 @@ static int run_command(Sess *s, char *line)
         return ACT_NONE;
     }
     if (!strcmp(line, "/column")) {
-        if (!strcmp(targ, "date")) cfg.col_date = !cfg.col_date;
-        else if (!strcmp(targ, "time")) cfg.col_time = !cfg.col_time;
-        else if (!strcmp(targ, "type")) cfg.col_type = !cfg.col_type;
-        else if (!strcmp(targ, "datetime")) {
-            /* any column visible -> hide both; both hidden -> show both */
-            bool show = !(cfg.col_date || cfg.col_time);
-            cfg.col_date = cfg.col_time = show;
+        /* Validate every name first, then toggle each one individually. */
+        bool td = false, tt = false, ty = false, any = false, ok = true;
+        char *save;
+        for (char *tok = strtok_r(targ, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+            any = true;
+            if (!strcmp(tok, "date")) td = !td;
+            else if (!strcmp(tok, "time")) tt = !tt;
+            else if (!strcmp(tok, "type")) ty = !ty;
+            else ok = false;
         }
-        else logmsg('e', "Usage: /column (date|time|datetime|type)");
+        if (!any || !ok) {
+            logmsg('e', "Usage: /column (date|time|type)...");
+        } else {
+            cfg.col_date ^= td;
+            cfg.col_time ^= tt;
+            cfg.col_type ^= ty;
+        }
+        return ACT_NONE;
+    }
+    if (!strcmp(line, "/log")) {
+        if (!targ[0]) {
+            close_log();
+        } else {
+            int fd = open_log(targ);
+            if (fd < 0) {
+                logmsg('e', "Failed to open %s: %s", targ, strerror(errno));
+            } else {
+                close_log();
+                log_fd = fd;
+            }
+        }
         return ACT_NONE;
     }
     if (!strcmp(line, "/delimiter")) {
@@ -779,6 +835,7 @@ static int run_session(Sess *s)
                 for (;;) {
                     ssize_t n = read(s->fd, buf, sizeof buf);
                     if (n > 0) {
+                        log_write(buf, (size_t)n);
                         rx_feed(buf, (size_t)n);
                         if ((size_t)n < sizeof buf) break;
                         continue;
@@ -911,17 +968,21 @@ static bool select_port(Port *out, int *baud, bool first)
 static void usage(FILE *f)
 {
     fputs("Usage: crial [--no-style] [--no-auto-connect] [--show-all]\n"
-          "              [--no-date] [--no-time] [--no-datetime]\n"
+          "              [--no-date] [--no-time] [--no-datetime] [--no-columns]\n"
+          "              [--log FILE]\n"
           "  --no-style         disable ASCII escape codes\n"
           "  --no-auto-connect  disable auto-connect (single port) and auto-reconnect\n"
           "  --show-all         do not filter likely-empty ports from the list\n"
           "  --no-date          hide the date column\n"
           "  --no-time          hide the time column\n"
-          "  --no-datetime      hide both the date and time columns\n", f);
+          "  --no-datetime      hide both the date and time columns\n"
+          "  --no-columns       hide all columns (date, time and type)\n"
+          "  --log FILE         append raw received serial data to FILE\n", f);
 }
 
 int main(int argc, char **argv)
 {
+    const char *log_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--no-style")) cfg.style = false;
         else if (!strcmp(argv[i], "--no-auto-connect")) cfg.auto_connect = false;
@@ -929,8 +990,21 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--no-date")) cfg.col_date = false;
         else if (!strcmp(argv[i], "--no-time")) cfg.col_time = false;
         else if (!strcmp(argv[i], "--no-datetime")) cfg.col_date = cfg.col_time = false;
+        else if (!strcmp(argv[i], "--no-columns")) cfg.col_date = cfg.col_time = cfg.col_type = false;
+        else if (!strcmp(argv[i], "--log") || has_prefix(argv[i], "--log=")) {
+            const char *f = argv[i][5] == '=' ? argv[i] + 6 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!f || !*f) { fputs("crial: --log needs a FILE\n", stderr); return 2; }
+            log_path = f;
+        }
         else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) { usage(stdout); return 0; }
         else { fprintf(stderr, "crial: unknown option '%s'\n", argv[i]); usage(stderr); return 2; }
+    }
+    if (log_path) {
+        log_fd = open_log(log_path);
+        if (log_fd < 0) {
+            fprintf(stderr, "crial: cannot open log file %s: %s\n", log_path, strerror(errno));
+            return 1;
+        }
     }
     const char *term = getenv("TERM");
     if (!isatty(0) || !isatty(1) || !term || !strcmp(term, "dumb")) cfg.style = false;

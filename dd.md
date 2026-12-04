@@ -2,22 +2,26 @@
 
 ## CLI
 
-    --no-style
+    --log FILE
 
-Disables ASCII escape codes.
+Logs received serial data to the specified file.
 
     --no-auto-connect
 
 Disables auto-connect when only one port is available and auto-reconnect when
 the connection is lost.
 
+    --no-date, --no-time, --no-datetime, --no-columns
+
+Hides date, time, and/or type columns from the output.
+
+    --no-style
+
+Disables ASCII escape codes.
+
     --show-all
 
 Do not filter out likely-empty ports from the select list.
-
-    --no-date, --no-time, --no-datetime
-
-Hides date and/or time columns from the output.
 
 ## TUI
 
@@ -96,7 +100,7 @@ reprinted if the user is interrupted by a received message.
 
 Clears the terminal.
 
-    /column (date|time|datetime|type)
+    /column (date|time|type)...
 
 Toggles the date/time/type columns.
 
@@ -115,6 +119,11 @@ Displays available commands.
     /info
 
 Displays info about the selected port.
+
+    /log [FILE]
+
+Begins logging serial data to FILE, replacing previous log file if it exists.
+Halts logging if no FILE is given.
 
     /select
 
