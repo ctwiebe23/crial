@@ -69,6 +69,7 @@ static struct {
 
 static char tbuf[TBUF_MAX];  /* the typing buffer */
 static size_t tlen;
+static size_t tcur;          /* cursor: byte offset into tbuf, always on a UTF-8 boundary */
 
 static unsigned char rx_buf[RXBUF_MAX];
 static size_t rx_len;
@@ -410,17 +411,35 @@ static void draw_prompt(void)
 
     int avail = cols - 1 - plen;
     if (avail < 1) avail = 1;
-    size_t cps = 0, start = 0;
-    for (size_t i = 0; i < tlen; i++) if (((unsigned char)tbuf[i] & 0xC0) != 0x80) cps++;
-    if (cps > (size_t)avail) {            /* show the tail of an overlong line */
-        size_t skip = cps - (size_t)avail, seen = 0;
-        for (size_t i = 0; i < tlen; i++) {
-            if (((unsigned char)tbuf[i] & 0xC0) == 0x80) continue;
-            if (seen++ == skip) { start = i; break; }
-        }
+    size_t cps = 0, ccp = 0;              /* total / before-cursor codepoint counts */
+    for (size_t i = 0; i < tlen; i++) {
+        if (((unsigned char)tbuf[i] & 0xC0) == 0x80) continue;
+        if (i < tcur) ccp++;
+        cps++;
     }
-    ob_put(tbuf + start, tlen - start);
-    ob_str("\033[0m");               /* cursor is left right after the text */
+    /* Horizontal scrolling: keep the cursor inside [view, view + avail]. */
+    static size_t view;
+    if (ccp < view) view = ccp;
+    if (ccp > view + (size_t)avail) view = ccp - (size_t)avail;
+    if (cps < view + (size_t)avail) view = cps > (size_t)avail ? cps - (size_t)avail : 0;
+    size_t sb = tlen, eb = tlen, idx = 0;
+    for (size_t i = 0; i < tlen; i++) {
+        if (((unsigned char)tbuf[i] & 0xC0) == 0x80) continue;
+        if (idx == view) sb = i;
+        if (idx == view + (size_t)avail) { eb = i; break; }
+        idx++;
+    }
+    if (view >= cps) sb = tlen;
+    ob_put(tbuf + sb, eb - sb);
+    ob_fmt("\033[0m\033[%d;%dH", rows, plen + (int)(ccp - view) + 1);
+}
+
+/* --nostyle only: show the typing buffer as a fresh row (no escape codes to redraw in place). */
+static void reprint_typing(void)
+{
+    put_prefix(NULL, NULL, '$', cfg.delim);
+    put_text(tbuf, tlen);
+    ob_str("\n");
 }
 
 static void log_row(char type, const char *s, size_t n)
@@ -441,11 +460,7 @@ static void log_row(char type, const char *s, size_t n)
         draw_prompt();
     } else {
         ob_str("\n");
-        if (tlen) {                          /* reprint the interrupted typing buffer */
-            put_prefix(NULL, NULL, '$', cfg.delim);
-            put_text(tbuf, tlen);
-            ob_str("\n");
-        }
+        if (tlen) reprint_typing();          /* reprint the interrupted typing buffer */
     }
 }
 
@@ -705,13 +720,64 @@ static int run_command(Sess *s, char *line)
     return ACT_NONE;
 }
 
+/* ---------------------------------------------------------------- history */
+
+#define HIST_MAX 1000
+
+static char *hist[HIST_MAX];          /* everything entered with <Enter>: sent lines and commands */
+static size_t histlen[HIST_MAX];
+static size_t hist_n, hist_pos;       /* hist_pos == hist_n: not browsing */
+static char draft[TBUF_MAX];          /* what was being typed when browsing started */
+static size_t draft_len;
+
+static void hist_add(const char *s, size_t n)
+{
+    if (!n) return;
+    if (hist_n && histlen[hist_n - 1] == n && !memcmp(hist[hist_n - 1], s, n)) return;
+    if (hist_n == HIST_MAX) {
+        free(hist[0]);
+        memmove(hist, hist + 1, (HIST_MAX - 1) * sizeof *hist);
+        memmove(histlen, histlen + 1, (HIST_MAX - 1) * sizeof *histlen);
+        hist_n--;
+    }
+    char *c = malloc(n);
+    if (!c) return;
+    memcpy(c, s, n);
+    hist[hist_n] = c;
+    histlen[hist_n] = n;
+    hist_n++;
+}
+
+static void hist_nav(int dir)         /* -1 = older (up), +1 = newer (down) */
+{
+    if (dir < 0) {
+        if (hist_pos == 0) return;
+        if (hist_pos == hist_n) { memcpy(draft, tbuf, tlen); draft_len = tlen; }
+        hist_pos--;
+    } else {
+        if (hist_pos >= hist_n) return;
+        hist_pos++;
+    }
+    if (hist_pos == hist_n) {
+        memcpy(tbuf, draft, draft_len);
+        tlen = draft_len;
+    } else {
+        memcpy(tbuf, hist[hist_pos], histlen[hist_pos]);
+        tlen = histlen[hist_pos];
+    }
+    tcur = tlen;
+    if (!cfg.style) reprint_typing();
+}
+
 static int submit(Sess *s)
 {
     tbuf[tlen] = 0;
+    hist_add(tbuf, tlen);
+    hist_pos = hist_n;
     if (tbuf[0] == '/' && tbuf[1] != '/') {
         char line[TBUF_MAX];
         memcpy(line, tbuf, tlen + 1);
-        tlen = 0;
+        tlen = tcur = 0;
         return run_command(s, line);
     }
     const char *txt = tbuf;
@@ -729,25 +795,102 @@ static int submit(Sess *s)
         return ACT_NONE;
     }
     sent_row(txt, n);
-    tlen = 0;
+    tlen = tcur = 0;
     return ACT_NONE;
+}
+
+static bool is_cont(char c) { return ((unsigned char)c & 0xC0) == 0x80; }
+
+static void cur_left(void)  { if (tcur) { do tcur--; while (tcur && is_cont(tbuf[tcur])); } }
+static void cur_right(void) { if (tcur < tlen) { tcur++; while (tcur < tlen && is_cont(tbuf[tcur])) tcur++; } }
+
+static void del_range(size_t from, size_t to)   /* remove tbuf[from, to) */
+{
+    memmove(tbuf + from, tbuf + to, tlen - to);
+    tlen -= to - from;
+    if (tcur > from) tcur = tcur < to ? from : tcur - (to - from);
+}
+
+static void del_before(void)
+{
+    size_t i = tcur;
+    if (!i) return;
+    do i--; while (i && is_cont(tbuf[i]));
+    del_range(i, tcur);
+}
+
+static void del_after(void)
+{
+    size_t j = tcur;
+    if (j >= tlen) return;
+    j++;
+    while (j < tlen && is_cont(tbuf[j])) j++;
+    del_range(tcur, j);
+}
+
+/* A word is a run of non-space bytes (safe for UTF-8: spaces are always boundaries). */
+static size_t word_start(size_t i)      /* start of the word at/before i */
+{
+    while (i && tbuf[i - 1] == ' ') i--;
+    while (i && tbuf[i - 1] != ' ') i--;
+    return i;
+}
+
+static size_t word_end(size_t i)        /* end of the word at/after i */
+{
+    while (i < tlen && tbuf[i] == ' ') i++;
+    while (i < tlen && tbuf[i] != ' ') i++;
+    return i;
+}
+
+static void del_word(void)       { del_range(word_start(tcur), tcur); }
+static void del_word_after(void) { del_range(tcur, word_end(tcur)); }
+
+/* Final byte of a CSI (ESC [ p0 ; p1 ; p2 final) or SS3 (ESC O final) key sequence.
+ * p1 is the xterm modifier parameter: ctrl is set when (p1 - 1) & 4. */
+static void key_seq(unsigned char c, const unsigned *p, int np)
+{
+    bool ctrl = np >= 1 && p[1] > 1 && ((p[1] - 1) & 4);
+    switch (c) {
+    case 'A': hist_nav(-1); break;
+    case 'B': hist_nav(1); break;
+    case 'C': if (ctrl) tcur = word_end(tcur); else cur_right(); break;
+    case 'D': if (ctrl) tcur = word_start(tcur); else cur_left(); break;
+    case 'H': tcur = 0; break;
+    case 'F': tcur = tlen; break;
+    case '~':
+        if (p[0] == 1 || p[0] == 7) tcur = 0;                          /* Home */
+        else if (p[0] == 4 || p[0] == 8) tcur = tlen;                  /* End */
+        else if (p[0] == 3) { if (ctrl) del_word_after(); else del_after(); }  /* Delete */
+        else if (p[0] == 27 && np >= 2 && p[2] == 127 && ((p[1] - 1) & 4))
+            del_word();                                                /* modifyOtherKeys C-BS */
+        break;
+    case 'u':                                                          /* CSI u (kitty/fixterms) */
+        if (p[0] == 127) { if (ctrl) del_word(); else del_before(); }
+        break;
+    }
 }
 
 static int input_feed(Sess *s, const unsigned char *b, size_t n)
 {
     static int st = 0;               /* 0 normal, 1 after ESC, 2 in CSI, 3 after SS3 */
     static bool last_cr = false;
+    static unsigned csi_p[3];        /* numeric CSI parameters */
+    static int csi_np;               /* index of the parameter being read */
     for (size_t i = 0; i < n; i++) {
         unsigned char c = b[i];
         if (st == 1) {
-            if (c == '[') { st = 2; continue; }
+            if (c == '[') { st = 2; memset(csi_p, 0, sizeof csi_p); csi_np = 0; continue; }
             if (c == 'O') { st = 3; continue; }
             st = 0;                  /* Alt+key: treat as the plain key */
         } else if (st == 2) {
-            if (c >= 0x40 && c <= 0x7e) st = 0;
+            if (c >= '0' && c <= '9') { if (csi_p[csi_np] < 1000) csi_p[csi_np] = csi_p[csi_np] * 10 + (c - '0'); }
+            else if (c == ';') { if (csi_np < 2) csi_np++; }
+            else if (c >= 0x40 && c <= 0x7e) { st = 0; key_seq(c, csi_p, csi_np); }
             continue;
-        } else if (st == 3) {
+        } else if (st == 3) {        /* SS3 form (application cursor mode) */
             st = 0;
+            { static const unsigned none[3]; key_seq(c, none, 0); }
             continue;
         }
 
@@ -760,16 +903,17 @@ static int input_feed(Sess *s, const unsigned char *b, size_t n)
             last_cr = (c == '\r');
             int a = submit(s);
             if (a) return a;
-        } else if (c == 0x7f || c == 0x08) {
-            while (tlen && ((unsigned char)tbuf[tlen - 1] & 0xC0) == 0x80) tlen--;
-            if (tlen) tlen--;
-        } else if (c == 0x15) {                          /* <C-u> */
-            tlen = 0;
-        } else if (c == 0x17) {                          /* <C-w> */
-            while (tlen && tbuf[tlen - 1] == ' ') tlen--;
-            while (tlen && tbuf[tlen - 1] != ' ') tlen--;
-        } else if (c >= 0x20 && tlen < TBUF_MAX - 1) {
-            tbuf[tlen++] = (char)c;
+        } else if (c == 0x7f) del_before();
+        else if (c == 0x08) del_word();                  /* <C-BS> (most terminals send ^H) */
+        else if (c == 0x01) tcur = 0;                    /* <C-a> */
+        else if (c == 0x05) tcur = tlen;                 /* <C-e> */
+        else if (c == 0x15) del_range(0, tcur);          /* <C-u>: kill to start */
+        else if (c == 0x0b) del_range(tcur, tlen);       /* <C-k>: kill to end */
+        else if (c == 0x17) del_word();                  /* <C-w> */
+        else if (c >= 0x20 && tlen < TBUF_MAX - 1) {
+            memmove(tbuf + tcur + 1, tbuf + tcur, tlen - tcur);
+            tbuf[tcur++] = (char)c;
+            tlen++;
         }
     }
     return ACT_NONE;
@@ -779,7 +923,8 @@ static int run_session(Sess *s)
 {
     tty_raw(true);
     if (cfg.style) style_begin();
-    tlen = 0;
+    tlen = tcur = 0;
+    hist_pos = hist_n;
     rx_len = 0;
     rx_skip_lf = false;
 
@@ -873,7 +1018,7 @@ static int run_session(Sess *s)
     }
 
     if (s->fd >= 0) { close(s->fd); s->fd = -1; }
-    tlen = 0;
+    tlen = tcur = 0;
     style_end();
     tty_raw(false);
     return act;
