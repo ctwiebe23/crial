@@ -134,6 +134,7 @@ Crial supports many common text navigation patterns:
 1.  `<C-Delete>`: Delete a whole word after the cursor.
 1.  `<C-u>`: Delete to start of line.
 1.  `<C-k>`: Delete to end of line.
+1.  `<C-Up>` and `<C-Down>`: Navigate command history.
 
 # FLAGS AND OPTIONS
 
